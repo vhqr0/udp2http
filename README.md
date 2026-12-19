@@ -56,14 +56,15 @@ TUN ⇄ tun2udp ⇄ (本地 UDP) ⇄ udp2http ⇄ (若干 HTTP 通道) ⇄ udp2h
 ## 组成
 
 - `udp2http.py`：本地 UDP 端口和 HTTP 通道之间的桥，支持上面五种通道。既能作为客户端主动建立通道（`-c`），也能作为服务端接受通道（`-l`），两种角色可以同时使用。依赖 aiohttp。
-- `tun2udp.py`：TUN 设备和 UDP 之间的桥，一个 IP 包对应一个数据报，只依赖标准库，只支持 Linux。
+- `tun2udp.py`：TUN 设备和 UDP 之间的桥，一个 IP 包对应一个数据报，只支持 Linux。明文模式只依赖标准库；可选的加密（`-k`）需要 cryptography，可以不经过 udp2http，两端直接走 UDP。
 
 ## 安装
 
 ```sh
 pip install aiohttp
+pip install cryptography   # 只在 tun2udp 用 -k 加密时需要
 # 或
-uv sync
+uv sync --extra crypto
 ```
 
 ## 用法
@@ -118,7 +119,25 @@ python3 udp2http.py -u 127.0.0.1:5001 -p 127.0.0.1:5000 \
 
 trojan 不需要等待服务端的应答，比 socks5 每条连接少两个 RTT。TUN 上只需要对端这个小网段的路由，不用改默认路由，也不用改 DNS。
 
-### 3. 直接承载其他 UDP 协议
+### 3. 不经过 HTTP：两个 tun2udp 加密直连
+
+网络干净、UDP 能用时，可以不用 udp2http，两端的 tun2udp 直接通过 UDP 加密通信。性能更好，流量特征则是加密的 UDP。
+
+```sh
+pip install cryptography
+
+# 服务端：被动接受，对端地址跟随最后一个合法的包（客户端换网络也能跟上）
+python3 tun2udp.py -i tun0 -l 0.0.0.0:5000 -a -k PASSWORD
+# 客户端
+python3 tun2udp.py -i tun0 -l 0.0.0.0:5000 -p server.example.com:5000 -k PASSWORD
+```
+
+- 加密用 ChaCha20-Poly1305，密钥由共享密码经 scrypt 派生。每个包多 44 字节，TUN 的 MTU 设成 1400 以下就够了。
+- 会拒绝：认证不通过的包、时间和本地相差超过 `-w` 秒（默认 30）的包、窗口期内重复的包（防重放），以及自己发出又被反射回来的包。两端的时钟要大致同步。
+- 没有握手，也没有前向保密：密码泄露的话，录下来的流量都能被解密。要更强的安全性，可以直接用 WireGuard。
+- 走 udp2http 时不需要 `-k`，通道的 TLS 已经负责了加密。
+
+### 4. 直接承载其他 UDP 协议
 
 不用 `tun2udp`，也可以把其他 UDP 程序直接对接到 udp2http 的本地端口上。比如 WireGuard：客户端把 peer 的 endpoint 设为 `127.0.0.1:5001`；服务端 udp2http 的 `-p` 设为 WireGuard 的监听端口。
 
@@ -141,7 +160,7 @@ trojan 不需要等待服务端的应答，比 socks5 每条连接少两个 RTT�
 | `--retry` | 首次重连前等待的秒数，默认 1；之后每次失败加倍，连上后恢复初始值 |
 | `--retry-max` | 重连间隔的上限，默认 3600 秒 |
 
-`tun2udp.py`：`-i` TUN 设备名，`-l` 本地 UDP 地址，`-p` 对端（udp2http）地址。
+`tun2udp.py`：`-i` TUN 设备名；`-l` 本地 UDP 地址；`-p` 对端地址（udp2http 或远端的 tun2udp）；`-a` 被动接受，对端地址跟随最后一个合法的包；`-k` 共享密码，开启加密；`-w` 允许的时钟偏差秒数，默认 30。`-a` 不配 `-k` 时，只应监听本机地址。
 
 建议两端都用 `-p` 固定本地对端，这样即使本地还没有发出过数据，也能收到对端发来的数据报。
 
