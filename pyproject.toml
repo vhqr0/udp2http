@@ -1,0 +1,7 @@
+[project]
+name = "udp2http"
+version = "0.1.0"
+description = "Carry UDP datagrams over HTTP channels."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["aiohttp"]
