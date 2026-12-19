@@ -15,15 +15,18 @@ TUN ⇄ tun2udp ⇄ (本地 UDP) ⇄ udp2http ⇄ (若干 HTTP 通道) ⇄ udp2h
 
 ## 通道类型
 
-| 类型 | 方向 | 做法 | 适用场景 |
+| | 双工 | 上行 | 下行 |
 |---|---|---|---|
-| `ws` | 双工 | WebSocket，一条消息一个数据报 | 中间设备支持 WebSocket 时首选 |
-| `ws-up` / `ws-down` | 上行 / 下行 | 只用一个方向的 WebSocket | 上下行要分开走不同入口时 |
-| `stream-up` | 上行 | 一个长时间的 chunked POST | 中间设备支持流式请求体 |
-| `packet-up` | 上行 | 每批数据报一个 POST，复用连接；连接失效时立即重试一次 | 能通过最普通的请求；在 HTTP/2/3 上应该是首选的上行方式 |
-| `stream-down` | 下行 | 一个长时间的 chunked GET 响应 | 中间设备不缓冲响应时，效率最高 |
-| `stream` | 双工 | 一个 POST，请求体做上行、响应体做下行，两个方向同时传 | 中间设备支持 HTTP 全双工时；不用 WebSocket 也能一条连接双向 |
-| `sse` | 下行 | `text/event-stream`，数据报转成 base64 | 中间设备会缓冲普通响应时；多约 33% 开销 |
+| WebSocket 长连接 | `ws` | `ws-up` | `ws-down` |
+| HTTP 流式长连接 | `stream` | `stream-up` | `stream-down` |
+| SSE 长连接 | | | `sse` |
+| 短请求 | | `packet-up` | |
+
+- **`ws` 系列**：WebSocket，一条消息一个数据报。中间设备支持 WebSocket 时首选。
+- **`stream` 系列**：chunked 的请求体做上行，chunked 的响应体做下行。`stream` 用一个 POST 同时做两个方向，`stream-up` 是一个只上行的长 POST，`stream-down` 是一个只下行的长 GET。没有 WebSocket 时用；中间设备不缓冲时效率最高。
+- **`sse`**：`text/event-stream`，数据报转成 base64。中间设备会缓冲普通响应时用，多约 33% 的开销。
+- **`packet-up`**：每批数据报一个 POST，复用连接，连接失效时立即重试一次。任何地方都能通过，在 HTTP/2/3 上应该是首选的上行方式。
+- 单向的通道，比如 `ws-up`、`ws-down`，适合上下行分开走不同入口的场景。
 
 - 字节流类型的通道用 2 字节长度前缀分帧，空帧用作心跳；SSE 用注释行做心跳。
 - 单向通道不需要两两配对：上行通道从共享队列取数据，下行通道把收到的数据交给本地，所以可以任意组合，比如两条 `packet-up` 加一条 `sse`。
