@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import base64
 import logging
+import os
 import random
 import socket
 import ssl
@@ -31,6 +32,9 @@ from aiohttp import web
 logger = logging.getLogger('udp2http')
 
 KEEPALIVE = 30
+# a channel whose send makes no progress for STALL seconds is dropped
+STALL = 20
+CHANNEL_ID = 'X-Channel-Id'
 FRAME = struct.Struct('!H')
 BATCH = 65536
 SSE_TYPE = 'text/event-stream'
@@ -76,6 +80,22 @@ class Local(asyncio.DatagramProtocol):
     def deliver(self, data):
         if data and self.peer is not None:
             self.transport.sendto(data, self.peer)
+
+
+def set_stall_timeout(sock):
+    """Abort the connection once sent data stays unacknowledged for STALL
+    seconds, so a vanished peer fails fast instead of after minutes of TCP
+    retransmission."""
+    if sock is not None and hasattr(socket, 'TCP_USER_TIMEOUT'):
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, STALL * 1000)
+
+
+def client_socket(addr_info):
+    family, type_, proto, _, _ = addr_info
+    sock = socket.socket(family, type_, proto)
+    sock.setblocking(False)
+    set_stall_timeout(sock)
+    return sock
 
 
 # encoding
@@ -130,7 +150,7 @@ async def send_stream(write, queue, encode, keepalive):
     """Write queued datagrams until write fails."""
     while True:
         data = await next_datagram(queue)
-        await write(keepalive if data is None else encode(data))
+        await asyncio.wait_for(write(keepalive if data is None else encode(data)), STALL)
 
 
 async def pump_ws(ws, local):
@@ -139,7 +159,8 @@ async def pump_ws(ws, local):
     async def send():
         try:
             while True:
-                await ws.send_bytes(await local.queue.get())
+                data = await local.queue.get()
+                await asyncio.wait_for(ws.send_bytes(data), STALL)
         except Exception as e:
             logger.debug('ws send failed: %s', e)
             await ws.close()
@@ -181,7 +202,7 @@ async def packet_up_channel(session, url, headers, local, up):
         for attempt in (1, 2):
             try:
                 async with session.post(url, data=body, headers=headers,
-                                        timeout=aiohttp.ClientTimeout(total=KEEPALIVE)) as resp:
+                                        timeout=aiohttp.ClientTimeout(total=STALL)) as resp:
                     resp.raise_for_status()
                 up()
                 break
@@ -201,7 +222,7 @@ async def stream_down_channel(session, url, headers, local, up):
 
 
 async def sse_channel(session, url, headers, local, up):
-    headers = {**(headers or {}), 'Accept': SSE_TYPE}
+    headers = {**headers, 'Accept': SSE_TYPE}
     async with session.get(url, headers=headers,
                            timeout=aiohttp.ClientTimeout(sock_read=KEEPALIVE * 3)) as resp:
         resp.raise_for_status()
@@ -228,9 +249,13 @@ async def dial(kind, url, local, token, retry, retry_max):
     The delay before reopening starts at retry and doubles after each failed
     attempt up to retry_max; it is reset once a channel gets established.
     """
-    headers = {'Authorization': auth_header(token)} if token else None
+    # the id stays the same across reopens, so the server can drop the
+    # previous, possibly half-dead, connection of this channel
+    headers = {CHANNEL_ID: os.urandom(8).hex()}
+    if token:
+        headers['Authorization'] = auth_header(token)
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=10)
-    connector = aiohttp.TCPConnector(keepalive_timeout=10)
+    connector = aiohttp.TCPConnector(keepalive_timeout=10, socket_factory=client_socket)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector,
                                      read_bufsize=2 ** 18) as session:
         delay = retry
@@ -273,11 +298,37 @@ async def accept_stream_down(request, local, content_type, encode, keepalive):
 
 
 def make_app(local, token, path):
-    """HTTP server accepting all channel types on path; anything else gets 404."""
+    """HTTP server accepting all channel types on path; anything else gets 404.
+
+    A request carrying the channel id of a live connection replaces it: the
+    client only reopens a channel after giving up on it, so the old one is
+    dead or dying and would otherwise keep taking datagrams from the queue.
+    """
+    channels = {}  # channel id -> (handler task, transport)
 
     async def handle(request):
         if token and request.headers.get('Authorization') != auth_header(token):
             raise web.HTTPNotFound()
+        set_stall_timeout(request.transport.get_extra_info('socket') if request.transport else None)
+        cid = request.headers.get(CHANNEL_ID)
+        if cid is None:
+            return await serve(request)
+        old = channels.get(cid)
+        if old is not None:
+            logger.info('replace channel %s from %s', cid, request.remote)
+            old_task, old_transport = old
+            old_task.cancel()
+            if old_transport is not None:
+                old_transport.close()
+        me = (asyncio.current_task(), request.transport)
+        channels[cid] = me
+        try:
+            return await serve(request)
+        finally:
+            if channels.get(cid) is me:
+                del channels[cid]
+
+    async def serve(request):
         if request.method == 'POST':
             await read_frames(request.content, local)
             return web.Response(status=204)
