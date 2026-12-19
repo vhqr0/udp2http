@@ -18,6 +18,7 @@ TUN ⇄ tun2udp ⇄ (本地 UDP) ⇄ udp2http ⇄ (若干 HTTP 通道) ⇄ udp2h
 | 类型 | 方向 | 做法 | 适用场景 |
 |---|---|---|---|
 | `ws` | 双工 | WebSocket，一条消息一个数据报 | 中间设备支持 WebSocket 时首选 |
+| `ws-up` / `ws-down` | 上行 / 下行 | 只用一个方向的 WebSocket | 上下行要分开走不同入口时 |
 | `stream-up` | 上行 | 一个长时间的 chunked POST | 中间设备支持流式请求体 |
 | `packet-up` | 上行 | 每批数据报一个 POST；连接断开时立即重试一次 | 只能通过最普通的请求时兜底 |
 | `stream-down` | 下行 | 一个长时间的 chunked GET 响应 | 中间设备不缓冲响应时，效率最高 |
@@ -25,7 +26,8 @@ TUN ⇄ tun2udp ⇄ (本地 UDP) ⇄ udp2http ⇄ (若干 HTTP 通道) ⇄ udp2h
 
 - 字节流类型的通道用 2 字节长度前缀分帧，空帧用作心跳；SSE 用注释行做心跳。
 - 单向通道不需要两两配对：上行通道从共享队列取数据，下行通道把收到的数据交给本地，所以可以任意组合，比如两条 `packet-up` 加一条 `sse`。
-- 服务端在同一个路径上接受所有类型：POST 是上行，WebSocket 升级请求是 `ws`，`Accept: text/event-stream` 是 `sse`，其余 GET 是 `stream-down`。
+- 方向都是从主动连接的一端看的。`ws-up` / `ws-down` 通过 `X-Channel-Mode` 头告诉服务端，服务端就不会在这条连接上发送数据（或者忽略收到的数据）。
+- 服务端在同一个路径上接受所有类型：POST 是上行，WebSocket 升级请求是 `ws` 系列，`Accept: text/event-stream` 是 `sse`，其余 GET 是 `stream-down`。
 - **僵尸通道的处理**：对端突然消失（断网、NAT 映射过期）时，旧连接可能半死不活，却还在从共享队列取数据。
   - 客户端的每条通道带一个固定的 `X-Channel-Id`，重连时沿用。服务端收到相同 ID 的新连接，就关掉旧的那条。
   - 所有连接都设置了 `TCP_USER_TIMEOUT`，发送卡住时也有超时，都是 20 秒。对端不再回来时，僵尸通道最多 20 秒左右就会被清掉。

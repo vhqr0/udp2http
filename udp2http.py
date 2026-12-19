@@ -9,6 +9,8 @@ datagrams, and reliability is left to the protocol on top.
 
 Channel types (client side, -c TYPE=URL):
   ws           duplex, websocket, one message per datagram
+  ws-up        upload only, websocket
+  ws-down      download only, websocket
   stream-up    upload, one long chunked POST
   packet-up    upload, one POST per batch of datagrams
   stream-down  download, one long chunked GET response
@@ -35,6 +37,7 @@ KEEPALIVE = 30
 # a channel whose send makes no progress for STALL seconds is dropped
 STALL = 20
 CHANNEL_ID = 'X-Channel-Id'
+CHANNEL_MODE = 'X-Channel-Mode'  # ws direction as seen by the dialer: up or down
 FRAME = struct.Struct('!H')
 BATCH = 65536
 SSE_TYPE = 'text/event-stream'
@@ -153,10 +156,13 @@ async def send_stream(write, queue, encode, keepalive):
         await asyncio.wait_for(write(keepalive if data is None else encode(data)), STALL)
 
 
-async def pump_ws(ws, local):
-    """Send queued datagrams to ws and deliver received ones until ws closes."""
+async def pump_ws(ws, local, send=True, recv=True):
+    """Send queued datagrams to ws and deliver received ones until ws closes.
 
-    async def send():
+    The ws is read even when recv is off, to keep the heartbeat working.
+    """
+
+    async def sender():
         try:
             while True:
                 data = await local.queue.get()
@@ -165,13 +171,14 @@ async def pump_ws(ws, local):
             logger.debug('ws send failed: %s', e)
             await ws.close()
 
-    task = asyncio.create_task(send())
+    task = asyncio.create_task(sender()) if send else None
     try:
         async for msg in ws:
-            if msg.type == aiohttp.WSMsgType.BINARY:
+            if recv and msg.type == aiohttp.WSMsgType.BINARY:
                 local.deliver(msg.data)
     finally:
-        task.cancel()
+        if task is not None:
+            task.cancel()
 
 
 # client channels
@@ -179,10 +186,14 @@ async def pump_ws(ws, local):
 # Each channel calls up() once it is established, and returns or raises when
 # it ends.
 
-async def ws_channel(session, url, headers, local, up):
-    async with session.ws_connect(url, headers=headers, heartbeat=KEEPALIVE) as ws:
-        up()
-        await pump_ws(ws, local)
+def ws_channel(mode=None):
+    async def channel(session, url, headers, local, up):
+        if mode is not None:
+            headers = {**headers, CHANNEL_MODE: mode}
+        async with session.ws_connect(url, headers=headers, heartbeat=KEEPALIVE) as ws:
+            up()
+            await pump_ws(ws, local, send=mode != 'down', recv=mode != 'up')
+    return channel
 
 
 async def stream_up_channel(session, url, headers, local, up):
@@ -231,7 +242,9 @@ async def sse_channel(session, url, headers, local, up):
 
 
 CHANNELS = {
-    'ws': ws_channel,
+    'ws': ws_channel(),
+    'ws-up': ws_channel('up'),
+    'ws-down': ws_channel('down'),
     'stream-up': stream_up_channel,
     'packet-up': packet_up_channel,
     'stream-down': stream_down_channel,
@@ -336,7 +349,9 @@ def make_app(local, token, path):
         if ws.can_prepare(request).ok:
             await ws.prepare(request)
             logger.info('accepted ws from %s', request.remote)
-            await pump_ws(ws, local)
+            mode = request.headers.get(CHANNEL_MODE)
+            # the dialer's upload is our download and vice versa
+            await pump_ws(ws, local, send=mode != 'up', recv=mode != 'down')
             logger.info('closed ws from %s', request.remote)
             return ws
         if SSE_TYPE in request.headers.get('Accept', ''):
