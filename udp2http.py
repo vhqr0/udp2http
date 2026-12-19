@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import base64
 import logging
+import random
 import socket
 import ssl
 import struct
@@ -154,25 +155,27 @@ async def pump_ws(ws, local):
 
 # client channels
 
-async def ws_channel(session, url, headers, local):
+# Each channel calls up() once it is established, and returns or raises when
+# it ends.
+
+async def ws_channel(session, url, headers, local, up):
     async with session.ws_connect(url, headers=headers, heartbeat=KEEPALIVE) as ws:
-        logger.info('connected ws %s', url)
+        up()
         await pump_ws(ws, local)
 
 
-async def stream_up_channel(session, url, headers, local):
+async def stream_up_channel(session, url, headers, local, up):
     async def body():
+        up()  # body is pulled only after the connection is open
         while True:
             data = await next_datagram(local.queue)
             yield frame(b'' if data is None else data)
 
-    logger.info('open stream-up %s', url)
     async with session.post(url, data=body(), headers=headers) as resp:
         resp.raise_for_status()
 
 
-async def packet_up_channel(session, url, headers, local):
-    logger.info('open packet-up %s', url)
+async def packet_up_channel(session, url, headers, local, up):
     while True:
         body = await batch(local.queue)
         for attempt in (1, 2):
@@ -180,6 +183,7 @@ async def packet_up_channel(session, url, headers, local):
                 async with session.post(url, data=body, headers=headers,
                                         timeout=aiohttp.ClientTimeout(total=KEEPALIVE)) as resp:
                     resp.raise_for_status()
+                up()
                 break
             except aiohttp.ServerDisconnectedError:
                 # stale keep-alive connection: retry once on a fresh one;
@@ -188,20 +192,20 @@ async def packet_up_channel(session, url, headers, local):
                     raise
 
 
-async def stream_down_channel(session, url, headers, local):
+async def stream_down_channel(session, url, headers, local, up):
     async with session.get(url, headers=headers,
                            timeout=aiohttp.ClientTimeout(sock_read=KEEPALIVE * 3)) as resp:
         resp.raise_for_status()
-        logger.info('connected stream-down %s', url)
+        up()
         await read_frames(resp.content, local)
 
 
-async def sse_channel(session, url, headers, local):
+async def sse_channel(session, url, headers, local, up):
     headers = {**(headers or {}), 'Accept': SSE_TYPE}
     async with session.get(url, headers=headers,
                            timeout=aiohttp.ClientTimeout(sock_read=KEEPALIVE * 3)) as resp:
         resp.raise_for_status()
-        logger.info('connected sse %s', url)
+        up()
         await read_events(resp.content, local)
 
 
@@ -218,20 +222,39 @@ def auth_header(token):
     return f'Bearer {token}'
 
 
-async def dial(kind, url, local, token, retry):
-    """Keep one client channel open, reopening it after failures."""
+async def dial(kind, url, local, token, retry, retry_max):
+    """Keep one client channel open, reopening it whenever it fails or ends.
+
+    The delay before reopening starts at retry and doubles after each failed
+    attempt up to retry_max; it is reset once a channel gets established.
+    """
     headers = {'Authorization': auth_header(token)} if token else None
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=10)
     connector = aiohttp.TCPConnector(keepalive_timeout=10)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector,
                                      read_bufsize=2 ** 18) as session:
+        delay = retry
         while True:
+            established = False
+
+            def up():
+                nonlocal established
+                if not established:
+                    established = True
+                    logger.info('connected %s %s', kind, url)
+
             try:
-                await CHANNELS[kind](session, url, headers, local)
-                logger.info('closed %s %s', kind, url)
+                await CHANNELS[kind](session, url, headers, local, up)
+                error = 'closed'
             except Exception as e:
-                logger.info('%s %s failed: %r', kind, url, e)
-            await asyncio.sleep(retry)
+                error = repr(e)
+            if established:
+                delay = retry
+            logger.info('%s %s %s: %s, retry in %.0fs', kind, url,
+                        'disconnected' if established else 'failed', error, delay)
+            # jitter keeps many channels from reconnecting in lockstep
+            await asyncio.sleep(delay * random.uniform(0.8, 1.2))
+            delay = min(delay * 2, retry_max)
 
 
 # server
@@ -284,7 +307,7 @@ async def run(args):
         lambda: Local(queue, peer), local_addr=udp_addr, family=family)
     logger.info('udp on %s', args.udp)
 
-    tasks = [asyncio.create_task(dial(kind, url, local, args.token, args.retry))
+    tasks = [asyncio.create_task(dial(kind, url, local, args.token, args.retry, args.retry_max))
              for kind, url in args.connect for _ in range(args.channels)]
 
     if args.listen:
@@ -294,9 +317,10 @@ async def run(args):
             ssl_context.load_cert_chain(args.cert, args.key)
         runner = web.AppRunner(make_app(local, args.token, args.path), access_log=None)
         await runner.setup()
-        host, port = parse_addr(args.listen)
-        await web.TCPSite(runner, host, port, ssl_context=ssl_context).start()
-        logger.info('http on %s%s', args.listen, args.path)
+        for addr in args.listen:
+            host, port = parse_addr(addr)
+            await web.TCPSite(runner, host, port, ssl_context=ssl_context).start()
+            logger.info('http on %s%s', addr, args.path)
 
     await asyncio.gather(*tasks, asyncio.Event().wait())
 
@@ -322,18 +346,21 @@ def main():
                         metavar='[TYPE=]URL', help='channel to open, repeatable; TYPE defaults to ws')
     parser.add_argument('-n', '--channels', type=int, default=1,
                         help='channels per --connect (default: %(default)s)')
-    parser.add_argument('-l', '--listen', metavar='HOST:PORT',
-                        help='accept channels on this http address')
+    parser.add_argument('-l', '--listen', action='append', default=[], metavar='HOST:PORT',
+                        help='accept channels on this http address, repeatable')
     parser.add_argument('--path', default='/',
                         help='http path for channels (default: %(default)s)')
-    parser.add_argument('--cert', help='tls certificate for --listen')
+    parser.add_argument('--cert', help='tls certificate for all --listen addresses')
     parser.add_argument('--key', help='tls private key for --listen')
     parser.add_argument('-t', '--token',
                         help='optional auth token; must match on both sides')
     parser.add_argument('-q', '--queue', type=int, default=256,
                         help='send queue size in datagrams (default: %(default)s)')
     parser.add_argument('--retry', type=float, default=1.0,
-                        help='seconds before reopening a channel (default: %(default)s)')
+                        help='initial seconds before reopening a channel, doubled after '
+                        'each failed attempt (default: %(default)s)')
+    parser.add_argument('--retry-max', type=float, default=3600.0,
+                        help='maximum seconds between attempts (default: %(default)s)')
     parser.add_argument('-d', '--debug', action='store_true')
     args = parser.parse_args()
     if not args.connect and not args.listen:
