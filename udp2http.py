@@ -14,6 +14,7 @@ Channel types (client side, -c TYPE=URL):
   stream-up    upload, one long chunked POST
   packet-up    upload, one POST per batch of datagrams
   stream-down  download, one long chunked GET response
+  stream       duplex, one long chunked POST and its chunked response
   sse          download, text/event-stream with base64 datagrams
 The server accepts all types on the same path.
 """
@@ -38,7 +39,8 @@ KEEPALIVE = 30
 # a channel whose send makes no progress for STALL seconds is dropped
 STALL = 20
 CHANNEL_ID = 'X-Channel-Id'
-CHANNEL_MODE = 'X-Channel-Mode'  # ws direction as seen by the dialer: up or down
+# ws direction as seen by the dialer (up or down), or duplex for a stream POST
+CHANNEL_MODE = 'X-Channel-Mode'
 FRAME = struct.Struct('!H')
 BATCH = 65536
 SSE_TYPE = 'text/event-stream'
@@ -223,15 +225,27 @@ def ws_channel(mode=None):
     return channel
 
 
-async def stream_up_channel(session, url, headers, local, up):
-    async def body():
+async def upload_body(local, up=None):
+    """Chunked request body of queued datagrams, with keepalive frames."""
+    if up is not None:
         up()  # body is pulled only after the connection is open
-        while True:
-            data = await next_datagram(local)
-            yield frame(b'' if data is None else data)
+    while True:
+        data = await next_datagram(local)
+        yield frame(b'' if data is None else data)
 
-    async with session.post(url, data=body(), headers=headers) as resp:
+
+async def stream_up_channel(session, url, headers, local, up):
+    async with session.post(url, data=upload_body(local, up), headers=headers) as resp:
         resp.raise_for_status()
+
+
+async def stream_channel(session, url, headers, local, up):
+    # the response is read while the request body is still being sent
+    async with session.post(url, data=upload_body(local), headers={**headers, CHANNEL_MODE: 'duplex'},
+                            timeout=aiohttp.ClientTimeout(sock_read=KEEPALIVE * 3)) as resp:
+        resp.raise_for_status()
+        up()
+        await read_frames(resp.content, local)
 
 
 async def packet_up_channel(session, url, headers, local, up):
@@ -275,6 +289,7 @@ CHANNELS = {
     'stream-up': stream_up_channel,
     'packet-up': packet_up_channel,
     'stream-down': stream_down_channel,
+    'stream': stream_channel,
     'sse': sse_channel,
 }
 
@@ -327,16 +342,27 @@ async def dial(kind, url, local, token, retry, retry_max):
 
 # server
 
-async def accept_stream_down(request, local, content_type, encode, keepalive):
+async def accept_stream_down(request, local, content_type, encode, keepalive, duplex=False):
+    """Stream datagrams in the response; with duplex also read the request body."""
     resp = web.StreamResponse(headers={'Content-Type': content_type,
                                        'Cache-Control': 'no-cache',
                                        'X-Accel-Buffering': 'no'})
     await resp.prepare(request)
-    logger.info('accepted %s from %s', content_type, request.remote)
+    name = 'stream' if duplex else content_type
+    logger.info('accepted %s from %s', name, request.remote)
+    reader = asyncio.create_task(read_frames(request.content, local)) if duplex else None
+    sender = asyncio.create_task(send_stream(resp.write, local, encode, keepalive))
     try:
-        await send_stream(resp.write, local, encode, keepalive)
-    except Exception as e:
-        logger.info('closed %s from %s: %r', content_type, request.remote, e)
+        # either direction ending ends the channel
+        done, _ = await asyncio.wait([t for t in (reader, sender) if t is not None],
+                                     return_when=asyncio.FIRST_COMPLETED)
+        for t in done:
+            if t.exception() is not None:
+                logger.info('closed %s from %s: %r', name, request.remote, t.exception())
+    finally:
+        for t in (reader, sender):
+            if t is not None:
+                t.cancel()
     return resp
 
 
@@ -373,6 +399,9 @@ def make_app(local, token, path):
                 del channels[cid]
 
     async def serve(request):
+        if request.method == 'POST' and request.headers.get(CHANNEL_MODE) == 'duplex':
+            return await accept_stream_down(request, local, 'application/octet-stream',
+                                            frame, frame(b''), duplex=True)
         if request.method == 'POST':
             await read_frames(request.content, local)
             return web.Response(status=204)
