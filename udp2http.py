@@ -289,11 +289,14 @@ async def dial(kind, url, local, token, retry, retry_max):
     The delay before reopening starts at retry and doubles after each failed
     attempt up to retry_max; it is reset once a channel gets established.
     """
-    # the id stays the same across reopens, so the server can drop the
-    # previous, possibly half-dead, connection of this channel
-    headers = {CHANNEL_ID: os.urandom(8).hex()}
+    headers = {}
     if token:
         headers['Authorization'] = auth_header(token)
+    if kind != 'packet-up':
+        # a long-lived channel keeps its id across reopens, so the server can
+        # drop the previous, possibly half-dead, connection of this channel;
+        # packet-up requests are independent short requests and carry none
+        headers[CHANNEL_ID] = os.urandom(8).hex()
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=10)
     connector = aiohttp.TCPConnector(keepalive_timeout=10, socket_factory=client_socket)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector,
@@ -340,9 +343,10 @@ async def accept_stream_down(request, local, content_type, encode, keepalive):
 def make_app(local, token, path):
     """HTTP server accepting all channel types on path; anything else gets 404.
 
-    A request carrying the channel id of a live connection replaces it: the
-    client only reopens a channel after giving up on it, so the old one is
-    dead or dying and would otherwise keep taking datagrams from the queue.
+    Long-lived channels carry a channel id, and a request carrying the id of
+    a live connection replaces it: the client only reopens a channel after
+    giving up on it, so the old one is dead or dying and would otherwise keep
+    taking datagrams from the queue. Short packet-up requests carry no id.
     """
     channels = {}  # channel id -> (handler task, transport)
 
