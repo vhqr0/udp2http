@@ -75,10 +75,11 @@ class Local(asyncio.DatagramProtocol):
                 return
         else:
             self.peer = addr
-        try:
-            self.queue.put_nowait(data)
-        except asyncio.QueueFull:
-            logger.debug('send queue full, drop %d bytes', len(data))
+        if self.queue.full():
+            # drop the oldest: it is the most likely to be stale already
+            dropped = self.queue.get_nowait()
+            logger.debug('send queue full, drop %d bytes', len(dropped))
+        self.queue.put_nowait(data)
 
     def deliver(self, data):
         if data and self.peer is not None:
