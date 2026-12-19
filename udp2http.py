@@ -12,7 +12,6 @@ Channel types (client side, -c TYPE=URL):
   ws-up        upload only, websocket
   ws-down      download only, websocket
   stream-up    upload, one long chunked POST
-  packet-up    upload, one POST per batch of datagrams
   stream-down  download, one long chunked GET response
   sse          download, text/event-stream with base64 datagrams
 The server accepts all types on the same path.
@@ -40,7 +39,6 @@ STALL = 20
 CHANNEL_ID = 'X-Channel-Id'
 CHANNEL_MODE = 'X-Channel-Mode'  # ws direction as seen by the dialer: up or down
 FRAME = struct.Struct('!H')
-BATCH = 65536
 SSE_TYPE = 'text/event-stream'
 
 
@@ -165,17 +163,6 @@ async def next_datagram(local):
         return None
 
 
-async def batch(local):
-    """Wait for one datagram, then take what is already queued, as frames."""
-    body = frame(await local.get())
-    while len(body) < BATCH:
-        try:
-            body += frame(local.get_nowait())
-        except asyncio.QueueEmpty:
-            break
-    return body
-
-
 async def send_stream(write, local, encode, keepalive):
     """Write queued datagrams until write fails."""
     while True:
@@ -234,23 +221,6 @@ async def stream_up_channel(session, url, headers, local, up):
         resp.raise_for_status()
 
 
-async def packet_up_channel(session, url, headers, local, up):
-    while True:
-        body = await batch(local)
-        for attempt in (1, 2):
-            try:
-                async with session.post(url, data=body, headers=headers,
-                                        timeout=aiohttp.ClientTimeout(total=STALL)) as resp:
-                    resp.raise_for_status()
-                up()
-                break
-            except aiohttp.ServerDisconnectedError:
-                # stale keep-alive connection: retry once on a fresh one;
-                # a duplicate delivery is harmless for datagrams
-                if attempt == 2:
-                    raise
-
-
 async def stream_down_channel(session, url, headers, local, up):
     async with session.get(url, headers=headers,
                            timeout=aiohttp.ClientTimeout(sock_read=KEEPALIVE * 3)) as resp:
@@ -273,7 +243,6 @@ CHANNELS = {
     'ws-up': ws_channel('up'),
     'ws-down': ws_channel('down'),
     'stream-up': stream_up_channel,
-    'packet-up': packet_up_channel,
     'stream-down': stream_down_channel,
     'sse': sse_channel,
 }
@@ -295,7 +264,7 @@ async def dial(kind, url, local, token, retry, retry_max):
     if token:
         headers['Authorization'] = auth_header(token)
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=10)
-    connector = aiohttp.TCPConnector(keepalive_timeout=10, socket_factory=client_socket)
+    connector = aiohttp.TCPConnector(force_close=True, socket_factory=client_socket)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector,
                                      read_bufsize=2 ** 18) as session:
         delay = retry

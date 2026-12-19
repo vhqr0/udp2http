@@ -20,12 +20,11 @@ TUN ⇄ tun2udp ⇄ (本地 UDP) ⇄ udp2http ⇄ (若干 HTTP 通道) ⇄ udp2h
 | `ws` | 双工 | WebSocket，一条消息一个数据报 | 中间设备支持 WebSocket 时首选 |
 | `ws-up` / `ws-down` | 上行 / 下行 | 只用一个方向的 WebSocket | 上下行要分开走不同入口时 |
 | `stream-up` | 上行 | 一个长时间的 chunked POST | 中间设备支持流式请求体 |
-| `packet-up` | 上行 | 每批数据报一个 POST；连接断开时立即重试一次 | 只能通过最普通的请求时兜底 |
 | `stream-down` | 下行 | 一个长时间的 chunked GET 响应 | 中间设备不缓冲响应时，效率最高 |
 | `sse` | 下行 | `text/event-stream`，数据报转成 base64 | 中间设备会缓冲普通响应时；多约 33% 开销 |
 
 - 字节流类型的通道用 2 字节长度前缀分帧，空帧用作心跳；SSE 用注释行做心跳。
-- 单向通道不需要两两配对：上行通道从共享队列取数据，下行通道把收到的数据交给本地，所以可以任意组合，比如两条 `packet-up` 加一条 `sse`。
+- 单向通道不需要两两配对：上行通道从共享队列取数据，下行通道把收到的数据交给本地，所以可以任意组合，比如两条 `stream-up` 加一条 `sse`。
 - 方向都是从主动连接的一端看的。`ws-up` / `ws-down` 通过 `X-Channel-Mode` 头告诉服务端，服务端就不会在这条连接上发送数据（或者忽略收到的数据）。
 - 服务端在同一个路径上接受所有类型：POST 是上行，WebSocket 升级请求是 `ws` 系列，`Accept: text/event-stream` 是 `sse`，其余 GET 是 `stream-down`。
 - **僵尸通道的处理**：对端突然消失（断网、NAT 映射过期）时，旧连接可能半死不活，却还在从共享队列取数据。
@@ -79,7 +78,7 @@ python3 udp2http.py -u 127.0.0.1:5001 -p 127.0.0.1:5000 \
 
 ```sh
 python3 udp2http.py -u 127.0.0.1:5001 -p 127.0.0.1:5000 \
-    -c packet-up=https://a.example.com/tunnel -c sse=https://b.example.com/tunnel -t TOKEN
+    -c stream-up=https://a.example.com/tunnel -c sse=https://b.example.com/tunnel -t TOKEN
 ```
 
 两端只要连到同一个服务端（或者转发到同一个服务端），上下行走哪个入口都可以。
@@ -128,7 +127,6 @@ trojan 不需要等待服务端的应答，比 socks5 每条连接少两个 RTT�
 ## 已知限制
 
 - **乱序**：同一条连接的数据报可能分散在不同的通道上，到达顺序会被打乱。上层的 TCP 能处理乱序，但吞吐量会受影响。
-- **packet-up 吞吐有限**：每批数据要一次完整的请求往返，大流量的上行最好用 `ws` 或 `stream-up`。
 - **单向通道需要两端搭配**：比如只开了上行通道，对端发来的数据报就没有通道可走，会在对端的队列里被丢弃。
 - **卡住的通道扣住的数据**：除了手上的那个数据报，还包括已经写进 aiohttp 和内核发送缓冲区的数据。这些数据要么在通道恢复后迟到，要么随通道断开而丢失。
 - **点对点**：一套 udp2http 只对应一个对端，不做多对端的路由。
