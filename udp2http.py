@@ -27,6 +27,7 @@ import random
 import socket
 import ssl
 import struct
+import time
 
 import aiohttp
 from aiohttp import web
@@ -58,10 +59,16 @@ def resolve(addr, family=0):
 
 
 class Local(asyncio.DatagramProtocol):
-    """Local UDP endpoint: received datagrams go to the send queue."""
+    """Local UDP endpoint: received datagrams go to the send queue.
 
-    def __init__(self, queue, peer=None):
+    Queued datagrams carry their enqueue time; a datagram that waited longer
+    than max_age seconds (0: no limit) is dropped instead of sent, since the
+    protocol on top has most likely given up on it already.
+    """
+
+    def __init__(self, queue, peer=None, max_age=0):
         self.queue = queue
+        self.max_age = max_age
         self.peer = peer
         self.fixed_peer = peer is not None
         self.transport = None
@@ -77,9 +84,28 @@ class Local(asyncio.DatagramProtocol):
             self.peer = addr
         if self.queue.full():
             # drop the oldest: it is the most likely to be stale already
-            dropped = self.queue.get_nowait()
+            _, dropped = self.queue.get_nowait()
             logger.debug('send queue full, drop %d bytes', len(dropped))
-        self.queue.put_nowait(data)
+        self.queue.put_nowait((time.monotonic(), data))
+
+    def fresh(self, item):
+        queued_at, data = item
+        if self.max_age and time.monotonic() - queued_at > self.max_age:
+            logger.debug('datagram too old, drop %d bytes', len(data))
+            return None
+        return data
+
+    async def get(self):
+        """Next datagram that is not too old."""
+        while (data := self.fresh(await self.queue.get())) is None:
+            pass
+        return data
+
+    def get_nowait(self):
+        """Like get, but raise asyncio.QueueEmpty instead of waiting."""
+        while (data := self.fresh(self.queue.get_nowait())) is None:
+            pass
+        return data
 
     def deliver(self, data):
         if data and self.peer is not None:
@@ -131,29 +157,29 @@ async def read_events(content, local):
             local.deliver(base64.b64decode(line[5:].strip()))
 
 
-async def next_datagram(queue):
-    """Next datagram from queue, or None after KEEPALIVE seconds idle."""
+async def next_datagram(local):
+    """Next datagram to send, or None after KEEPALIVE seconds idle."""
     try:
-        return await asyncio.wait_for(queue.get(), KEEPALIVE)
+        return await asyncio.wait_for(local.get(), KEEPALIVE)
     except asyncio.TimeoutError:
         return None
 
 
-async def batch(queue):
+async def batch(local):
     """Wait for one datagram, then take what is already queued, as frames."""
-    body = frame(await queue.get())
+    body = frame(await local.get())
     while len(body) < BATCH:
         try:
-            body += frame(queue.get_nowait())
+            body += frame(local.get_nowait())
         except asyncio.QueueEmpty:
             break
     return body
 
 
-async def send_stream(write, queue, encode, keepalive):
+async def send_stream(write, local, encode, keepalive):
     """Write queued datagrams until write fails."""
     while True:
-        data = await next_datagram(queue)
+        data = await next_datagram(local)
         await asyncio.wait_for(write(keepalive if data is None else encode(data)), STALL)
 
 
@@ -166,7 +192,7 @@ async def pump_ws(ws, local, send=True, recv=True):
     async def sender():
         try:
             while True:
-                data = await local.queue.get()
+                data = await local.get()
                 await asyncio.wait_for(ws.send_bytes(data), STALL)
         except Exception as e:
             logger.debug('ws send failed: %s', e)
@@ -201,7 +227,7 @@ async def stream_up_channel(session, url, headers, local, up):
     async def body():
         up()  # body is pulled only after the connection is open
         while True:
-            data = await next_datagram(local.queue)
+            data = await next_datagram(local)
             yield frame(b'' if data is None else data)
 
     async with session.post(url, data=body(), headers=headers) as resp:
@@ -210,7 +236,7 @@ async def stream_up_channel(session, url, headers, local, up):
 
 async def packet_up_channel(session, url, headers, local, up):
     while True:
-        body = await batch(local.queue)
+        body = await batch(local)
         for attempt in (1, 2):
             try:
                 async with session.post(url, data=body, headers=headers,
@@ -305,7 +331,7 @@ async def accept_stream_down(request, local, content_type, encode, keepalive):
     await resp.prepare(request)
     logger.info('accepted %s from %s', content_type, request.remote)
     try:
-        await send_stream(resp.write, local.queue, encode, keepalive)
+        await send_stream(resp.write, local, encode, keepalive)
     except Exception as e:
         logger.info('closed %s from %s: %r', content_type, request.remote, e)
     return resp
@@ -371,7 +397,7 @@ async def run(args):
     family, udp_addr = resolve(args.udp)
     peer = resolve(args.peer, family)[1] if args.peer else None
     _, local = await loop.create_datagram_endpoint(
-        lambda: Local(queue, peer), local_addr=udp_addr, family=family)
+        lambda: Local(queue, peer, args.max_age), local_addr=udp_addr, family=family)
     logger.info('udp on %s', args.udp)
 
     tasks = [asyncio.create_task(dial(kind, url, local, args.token, args.retry, args.retry_max))
@@ -422,7 +448,11 @@ def main():
     parser.add_argument('-t', '--token',
                         help='optional auth token; must match on both sides')
     parser.add_argument('-q', '--queue', type=int, default=256,
-                        help='send queue size in datagrams (default: %(default)s)')
+                        help='send queue size in datagrams; when full the oldest is dropped '
+                        '(default: %(default)s)')
+    parser.add_argument('-a', '--max-age', type=float, default=1.0,
+                        help='drop datagrams queued longer than this many seconds, '
+                        '0 for no limit (default: %(default)s)')
     parser.add_argument('--retry', type=float, default=1.0,
                         help='initial seconds before reopening a channel, doubled after '
                         'each failed attempt (default: %(default)s)')
